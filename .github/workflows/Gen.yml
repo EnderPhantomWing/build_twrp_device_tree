@@ -47,10 +47,12 @@ jobs:
           python-version: ${{ github.event.inputs.PY }}
           cache: 'pip'
 
-      - name: Install aospdtgen (latest main branch)
+      - name: Install aospdtgen (stable from PyPI)
         run: |
           pip3 install --upgrade pip
-          pip3 install git+https://github.com/sebaubuntu-python/aospdtgen@main
+          pip3 install aospdtgen
+          # 或者，如果需要最新开发版，注释上一行，启用下面一行
+          # pip3 install git+https://github.com/sebaubuntu-python/aospdtgen@master
 
       # ---------- 1. 从 Release 下载所有 .img ----------
       - name: Download all .img assets from Release
