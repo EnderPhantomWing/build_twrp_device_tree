@@ -31,7 +31,8 @@ jobs:
         run: |
           sudo apt update
           sudo apt -y install wget unzip zip python3-pip cpio file \
-            android-sdk-libsparse-utils
+            android-sdk-libsparse-utils \
+            e2fsprogs erofs-utils f2fs-tools lz4
 
       - name: Set up Python 3
         uses: actions/setup-python@v5
@@ -39,11 +40,10 @@ jobs:
           python-version: ${{ github.event.inputs.PY }}
           cache: 'pip'
 
-      - name: Install tools
+      - name: Install aospdtgen
         run: |
           pip3 install --upgrade pip
           pip3 install git+https://github.com/sebaubuntu-python/aospdtgen
-          pip3 install dumpyara
 
       # ---------- 1. 从 Release 下载所有 .img ----------
       - name: Download all .img assets from Release
@@ -61,12 +61,10 @@ jobs:
 
           mkdir -p input_firmware
 
-          # 先列出所有资产，方便排查
           echo "=== Available assets in release ==="
           gh release view "$TAG" --repo "$REPO" --json assets \
             --jq '.assets[].name' || true
 
-          # 只下载 .img 资产（sources.zip 等不会匹配）
           gh release download "$TAG" \
             --repo "$REPO" \
             --dir input_firmware \
@@ -76,9 +74,8 @@ jobs:
           echo "=== Downloaded files ==="
           ls -la input_firmware
 
-          # 关键检查：如果没下载到任何 .img，直接失败，避免后续莫名报错
           if ! ls input_firmware/*.img >/dev/null 2>&1; then
-            echo "ERROR: No .img files were downloaded. Check RELEASE_TAG / RELEASE_REPO / asset names."
+            echo "ERROR: No .img files downloaded. Check RELEASE_TAG / RELEASE_REPO / asset names."
             exit 1
           fi
 
@@ -86,91 +83,82 @@ jobs:
       - name: Inspect downloaded images
         run: |
           echo "=== file types ==="
-          file input_firmware/*.img || true
+          for f in input_firmware/*.img; do
+            echo "--- $f ---"
+            file "$f"
+          done
           echo "=== sizes ==="
           du -h input_firmware/*.img || true
 
-      # ---------- 3. 用 dumpyara 解包成 aospdtgen 期望的结构 ----------
-      - name: Prepare dump with dumpyara
+      # ---------- 3. 手动解包每个分区到 aospdtgen 期望的结构 ----------
+      - name: Manually unpack partitions into dump/
         run: |
           set -e
-          # dumpyara 会：
-          #  - 自动 simg2img（如果是 sparse）
-          #  - 自动 lpunpack super.img
-          #  - 自动把 *.img 解包成 system/ vendor/ 等目录
-          #  - 生成 aospdtgen 官方兼容的 dump 结构
-          dumpyara ./input_firmware ./dump
+          mkdir -p dump
 
-          echo "=== dumpyara output structure ==="
-          find ./dump -maxdepth 2 | head -100
+          for img in input_firmware/*.img; do
+            [ -f "$img" ] || continue
+            name=$(basename "$img" .img)
 
-      # ---------- 4. 兜底：如果 dumpyara 没解出 system 目录，手动处理 ----------
-      - name: Fallback - ensure system partition exists
-        run: |
-          set -e
-          if [ -d ./dump/system ]; then
-            echo "dump/system exists, good."
-            exit 0
-          fi
+            # boot 类镜像：不解包，直接放进 dump/ 根目录，aospdtgen 需要原始 boot.img
+            case "$name" in
+              boot|recovery|vendor_boot|init_boot|dtbo|vbmeta|vbmeta_system|vbmeta_vendor|super|super_raw)
+                echo ">>> Copy $name.img to dump/"
+                cp "$img" "dump/${name}.img"
+                continue
+                ;;
+            esac
 
-          echo "dump/system missing, trying manual unpack..."
+            # 文件系统分区：解包成目录
+            work_img="$img"
+            if file "$work_img" | grep -qi "Android sparse"; then
+              echo ">>> $name is sparse, converting to raw..."
+              simg2img "$work_img" "input_firmware/${name}_raw.img"
+              work_img="input_firmware/${name}_raw.img"
+            fi
 
-          # 如果 dump 里只有 system.img，手动解开
-          mkdir -p ./dump_manual
+            fs_type=$(file -b "$work_img")
+            echo ">>> Processing $name : $fs_type"
 
-          # 处理 super.img（如果有）
-          SUPER=""
-          for f in ./dump/*.img ./input_firmware/super.img; do
-            if [ -f "$f" ]; then
-              if file "$f" | grep -qi "Android sparse"; then
-                echo "Converting sparse $f ..."
-                simg2img "$f" "${f%.img}_raw.img"
-                SUPER="${f%.img}_raw.img"
-              elif file "$f" | grep -qi "LP"; then
-                SUPER="$f"
-              fi
+            mkdir -p "dump/$name"
+
+            if echo "$fs_type" | grep -qiE "ext[234]"; then
+              echo "    ext4 -> debugfs rdump"
+              debugfs -R "rdump / dump/$name" "$work_img" 2>/dev/null || true
+
+            elif echo "$fs_type" | grep -qi "erofs"; then
+              echo "    erofs -> fsck.erofs --extract"
+              fsck.erofs --extract="dump/$name" "$work_img" 2>/dev/null || true
+
+            elif echo "$fs_type" | grep -qi "f2fs"; then
+              echo "    f2fs -> sload.f2fs"
+              sload.f2fs -f "dump/$name" "$work_img" 2>/dev/null || true
+
+            else
+              echo "    !!! Unknown filesystem for $name, skipping unpack"
             fi
           done
 
-          if [ -n "$SUPER" ] && command -v lpunpack >/dev/null 2>&1; then
-            echo "Unpacking super: $SUPER"
-            lpunpack "$SUPER" ./dump_manual
-            # 处理 _a / _b 后缀
-            for f in ./dump_manual/*_a.img; do
-              [ -e "$f" ] || continue
-              base="${f%_a.img}"
-              [ -f "${base}.img" ] || mv "$f" "${base}.img"
-            done
-            rm -f ./dump_manual/*_b.img
+          echo "=== dump/ structure (maxdepth 2) ==="
+          find ./dump -maxdepth 2 | head -100
+
+          echo "=== verify dump/system exists and has content ==="
+          if [ -d dump/system ] && [ -n "$(ls -A dump/system 2>/dev/null)" ]; then
+            echo "OK: dump/system exists and is not empty"
+            ls dump/system | head -20
+          else
+            echo "ERROR: dump/system missing or empty after unpack"
+            exit 1
           fi
 
-          # 把原始 img 也拷进去
-          cp ./input_firmware/*.img ./dump_manual/ 2>/dev/null || true
-
-          echo "=== dump_manual contents ==="
-          ls -la ./dump_manual
-
-      # ---------- 5. 跑 aospdtgen ----------
+      # ---------- 4. 跑 aospdtgen ----------
       - name: Run aospdtgen
         run: |
           set -e
           mkdir -p out
+          python3 -m aospdtgen -o ./out/ ./dump
 
-          # 优先用 dumpyara 生成的 dump；若不存在再退回 dump_manual
-          if [ -d ./dump/system ]; then
-            echo "Using ./dump (dumpyara output)"
-            python3 -m aospdtgen -o ./out/ ./dump
-          elif [ -d ./dump_manual/system ]; then
-            echo "Using ./dump_manual"
-            python3 -m aospdtgen -o ./out/ ./dump_manual
-          else
-            echo "ERROR: No valid dump structure found."
-            echo "Neither ./dump/system nor ./dump_manual/system exists."
-            ls -la ./dump ./dump_manual 2>/dev/null || true
-            exit 1
-          fi
-
-      # ---------- 6. 打包 + 发布结果 ----------
+      # ---------- 5. 打包 + 发布结果 ----------
       - name: Create ZIP archive
         run: |
           set -e
@@ -191,16 +179,3 @@ jobs:
           body: DeviceTree for TWRP (aospdtgen)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      # ---------- 7. 失败时也把中间产物上传，方便排查 ----------
-      - name: Upload debug artifacts on failure
-        if: failure()
-        uses: actions/upload-artifact@v4
-        with:
-          name: debug-dump
-          path: |
-            input_firmware/
-            dump/
-            dump_manual/
-            out/
-          retention-days: 7
