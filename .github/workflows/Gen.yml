@@ -39,8 +39,11 @@ jobs:
           python-version: ${{ github.event.inputs.PY }}
           cache: 'pip'
 
-      - name: Install aospdtgen
-        run: pip3 install git+https://github.com/sebaubuntu-python/aospdtgen
+      - name: Install tools
+        run: |
+          pip3 install --upgrade pip
+          pip3 install git+https://github.com/sebaubuntu-python/aospdtgen
+          pip3 install dumpyara
 
       # ---------- 1. 从 Release 下载所有 .img ----------
       - name: Download all .img assets from Release
@@ -55,78 +58,127 @@ jobs:
           fi
           echo "Release repo: $REPO"
           echo "Release tag : $TAG"
-          mkdir -p dump
 
-          # --pattern "*.img" 只下载 .img 资产
-          # GitHub 自动生成的 sources.zip / zipball / tarball 不是 asset，不会被匹配
+          mkdir -p input_firmware
+
+          # 先列出所有资产，方便排查
+          echo "=== Available assets in release ==="
+          gh release view "$TAG" --repo "$REPO" --json assets \
+            --jq '.assets[].name' || true
+
+          # 只下载 .img 资产（sources.zip 等不会匹配）
           gh release download "$TAG" \
             --repo "$REPO" \
-            --dir dump \
+            --dir input_firmware \
             --pattern "*.img" \
             --clobber
 
-          echo "=== Downloaded ==="
-          ls -la dump
+          echo "=== Downloaded files ==="
+          ls -la input_firmware
 
-      # ---------- 2. 如果有 super.img，解包出逻辑分区 ----------
-      - name: Unpack super.img (if present)
+          # 关键检查：如果没下载到任何 .img，直接失败，避免后续莫名报错
+          if ! ls input_firmware/*.img >/dev/null 2>&1; then
+            echo "ERROR: No .img files were downloaded. Check RELEASE_TAG / RELEASE_REPO / asset names."
+            exit 1
+          fi
+
+      # ---------- 2. 诊断 ----------
+      - name: Inspect downloaded images
+        run: |
+          echo "=== file types ==="
+          file input_firmware/*.img || true
+          echo "=== sizes ==="
+          du -h input_firmware/*.img || true
+
+      # ---------- 3. 用 dumpyara 解包成 aospdtgen 期望的结构 ----------
+      - name: Prepare dump with dumpyara
         run: |
           set -e
-          cd dump
+          # dumpyara 会：
+          #  - 自动 simg2img（如果是 sparse）
+          #  - 自动 lpunpack super.img
+          #  - 自动把 *.img 解包成 system/ vendor/ 等目录
+          #  - 生成 aospdtgen 官方兼容的 dump 结构
+          dumpyara ./input_firmware ./dump
 
-          if [ ! -f super.img ]; then
-            echo "No super.img found, skip unpacking."
+          echo "=== dumpyara output structure ==="
+          find ./dump -maxdepth 2 | head -100
+
+      # ---------- 4. 兜底：如果 dumpyara 没解出 system 目录，手动处理 ----------
+      - name: Fallback - ensure system partition exists
+        run: |
+          set -e
+          if [ -d ./dump/system ]; then
+            echo "dump/system exists, good."
             exit 0
           fi
 
-          echo "super.img found, unpacking..."
+          echo "dump/system missing, trying manual unpack..."
 
-          # 检查是否 sparse，需要先转 raw
-          SUPER=super.img
-          if file super.img | grep -qi "Android sparse"; then
-            echo "super.img is sparse, converting to raw..."
-            simg2img super.img super_raw.img
-            SUPER=super_raw.img
+          # 如果 dump 里只有 system.img，手动解开
+          mkdir -p ./dump_manual
+
+          # 处理 super.img（如果有）
+          SUPER=""
+          for f in ./dump/*.img ./input_firmware/super.img; do
+            if [ -f "$f" ]; then
+              if file "$f" | grep -qi "Android sparse"; then
+                echo "Converting sparse $f ..."
+                simg2img "$f" "${f%.img}_raw.img"
+                SUPER="${f%.img}_raw.img"
+              elif file "$f" | grep -qi "LP"; then
+                SUPER="$f"
+              fi
+            fi
+          done
+
+          if [ -n "$SUPER" ] && command -v lpunpack >/dev/null 2>&1; then
+            echo "Unpacking super: $SUPER"
+            lpunpack "$SUPER" ./dump_manual
+            # 处理 _a / _b 后缀
+            for f in ./dump_manual/*_a.img; do
+              [ -e "$f" ] || continue
+              base="${f%_a.img}"
+              [ -f "${base}.img" ] || mv "$f" "${base}.img"
+            done
+            rm -f ./dump_manual/*_b.img
           fi
 
-          # 获取 lpunpack（多源 fallback）
-          if ! command -v lpunpack >/dev/null 2>&1; then
-            echo "Downloading lpunpack..."
-            sudo bash -c '
-              set -e
-              urls=(
-                "https://github.com/Lonely-Panda/lpunpack/releases/download/v1.0/lpunpack"
-                "https://github.com/ssut/lpunpack/releases/download/v1.0/lpunpack"
-              )
-              for u in "${urls[@]}"; do
-                echo "Trying $u"
-                if wget -q "$u" -O /usr/local/bin/lpunpack; then
-                  chmod +x /usr/local/bin/lpunpack
-                  if /usr/local/bin/lpunpack --help >/dev/null 2>&1 || true; then
-                    echo "OK: $u"
-                    exit 0
-                  fi
-                fi
-              done
-              echo "All lpunpack sources failed"; exit 1
-            '
-          fi
+          # 把原始 img 也拷进去
+          cp ./input_firmware/*.img ./dump_manual/ 2>/dev/null || true
 
-          lpunpack "$SUPER" .
-          rm -f "$SUPER"
+          echo "=== dump_manual contents ==="
+          ls -la ./dump_manual
 
-          echo "=== After unpack ==="
-          ls -la
-
-      # ---------- 3. 跑 aospdtgen ----------
+      # ---------- 5. 跑 aospdtgen ----------
       - name: Run aospdtgen
         run: |
+          set -e
           mkdir -p out
-          python3 -m aospdtgen -o ./out/ ./dump
 
-      # ---------- 4. 打包 + 发布结果 ----------
+          # 优先用 dumpyara 生成的 dump；若不存在再退回 dump_manual
+          if [ -d ./dump/system ]; then
+            echo "Using ./dump (dumpyara output)"
+            python3 -m aospdtgen -o ./out/ ./dump
+          elif [ -d ./dump_manual/system ]; then
+            echo "Using ./dump_manual"
+            python3 -m aospdtgen -o ./out/ ./dump_manual
+          else
+            echo "ERROR: No valid dump structure found."
+            echo "Neither ./dump/system nor ./dump_manual/system exists."
+            ls -la ./dump ./dump_manual 2>/dev/null || true
+            exit 1
+          fi
+
+      # ---------- 6. 打包 + 发布结果 ----------
       - name: Create ZIP archive
         run: |
+          set -e
+          ls -la ./out
+          if [ -z "$(ls -A ./out)" ]; then
+            echo "ERROR: aospdtgen produced no output"
+            exit 1
+          fi
           cd ./out
           zip -r -9 DeviceTree.zip ./*
 
@@ -139,3 +191,16 @@ jobs:
           body: DeviceTree for TWRP (aospdtgen)
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------- 7. 失败时也把中间产物上传，方便排查 ----------
+      - name: Upload debug artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-dump
+          path: |
+            input_firmware/
+            dump/
+            dump_manual/
+            out/
+          retention-days: 7
