@@ -30,9 +30,16 @@ jobs:
       - name: Prepare environment
         run: |
           sudo apt update
-          sudo apt -y install wget unzip zip python3-pip cpio file \
+          sudo apt -y install wget unzip zip python3-pip cpio file git \
             android-sdk-libsparse-utils \
             e2fsprogs erofs-utils f2fs-tools lz4
+          echo "=== verify critical tools ==="
+          which file && file --version | head -1
+          which cpio && cpio --version | head -1
+          which simg2img && simg2img --help 2>&1 | head -1 || true
+          which debugfs && debugfs -V 2>&1 | head -1 || true
+          which fsck.erofs && fsck.erofs --help 2>&1 | head -1 || true
+          which sload.f2fs && sload.f2fs --help 2>&1 | head -1 || true
 
       - name: Set up Python 3
         uses: actions/setup-python@v5
@@ -40,10 +47,10 @@ jobs:
           python-version: ${{ github.event.inputs.PY }}
           cache: 'pip'
 
-      - name: Install aospdtgen
+      - name: Install aospdtgen (latest main branch)
         run: |
           pip3 install --upgrade pip
-          pip3 install git+https://github.com/sebaubuntu-python/aospdtgen
+          pip3 install git+https://github.com/sebaubuntu-python/aospdtgen@main
 
       # ---------- 1. 从 Release 下载所有 .img ----------
       - name: Download all .img assets from Release
@@ -100,7 +107,7 @@ jobs:
             [ -f "$img" ] || continue
             name=$(basename "$img" .img)
 
-            # boot 类镜像：不解包，直接放进 dump/ 根目录，aospdtgen 需要原始 boot.img
+            # boot 类镜像：不解包，直接放进 dump/ 根目录
             case "$name" in
               boot|recovery|vendor_boot|init_boot|dtbo|vbmeta|vbmeta_system|vbmeta_vendor|super|super_raw)
                 echo ">>> Copy $name.img to dump/"
@@ -151,14 +158,45 @@ jobs:
             exit 1
           fi
 
-      # ---------- 4. 跑 aospdtgen ----------
-      - name: Run aospdtgen
+      # ---------- 4. 诊断 AIK 是否能解 vendor_boot ----------
+      - name: Inspect vendor_boot / boot image headers
+        run: |
+          set -e
+          for img in dump/vendor_boot.img dump/boot.img dump/recovery.img; do
+            [ -f "$img" ] || continue
+            echo "=== $img header (first 64 bytes) ==="
+            hexdump -C -n 64 "$img" || true
+            echo "=== file type ==="
+            file "$img"
+            echo
+          done
+
+      # ---------- 5. 尝试跑 aospdtgen ----------
+      - name: Run aospdtgen (attempt 1 - full dump)
+        id: aospdtgen_attempt1
+        continue-on-error: true
         run: |
           set -e
           mkdir -p out
           python3 -m aospdtgen -o ./out/ ./dump
 
-      # ---------- 5. 打包 + 发布结果 ----------
+      # ---------- 6. 如果失败，且是 vendor_boot 问题，移除 vendor_boot.img 后重试 ----------
+      - name: Run aospdtgen (attempt 2 - without vendor_boot.img)
+        if: steps.aospdtgen_attempt1.outcome == 'failure'
+        run: |
+          set -e
+          echo "=== Attempt 1 failed, retrying without vendor_boot.img ==="
+          if [ -f dump/vendor_boot.img ]; then
+            mkdir -p dump_disabled
+            mv dump/vendor_boot.img dump_disabled/
+            echo "Moved vendor_boot.img out of dump/"
+          fi
+          # 清理 attempt1 可能留下的残留
+          rm -rf out
+          mkdir -p out
+          python3 -m aospdtgen -o ./out/ ./dump
+
+      # ---------- 7. 打包 + 发布结果 ----------
       - name: Create ZIP archive
         run: |
           set -e
