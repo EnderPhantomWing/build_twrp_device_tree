@@ -1,4 +1,4 @@
-name: Generate TWRP Device Tree (aospdtgen + super)
+name: Generate TWRP Device Tree (from Release dump)
 
 on:
   workflow_dispatch:
@@ -7,9 +7,13 @@ on:
         description: 'Python 3 version'
         required: true
         default: '3.11'
-      DUMP:
-        description: 'Direct URL to dump.zip (must contain super.img + boot/recovery/vendor_boot/dtbo/vbmeta)'
+      RELEASE_TAG:
+        description: 'Release tag that contains the .img assets (e.g. dump-v1)'
         required: true
+        default: ''
+      RELEASE_REPO:
+        description: 'owner/repo of the Release (empty = current repo)'
+        required: false
         default: ''
 
 permissions:
@@ -26,7 +30,8 @@ jobs:
       - name: Prepare environment
         run: |
           sudo apt update
-          sudo apt -y install wget unzip zip python3-pip cpio android-sdk-libsparse-utils
+          sudo apt -y install wget unzip zip python3-pip cpio file \
+            android-sdk-libsparse-utils
 
       - name: Set up Python 3
         uses: actions/setup-python@v5
@@ -37,50 +42,89 @@ jobs:
       - name: Install aospdtgen
         run: pip3 install git+https://github.com/sebaubuntu-python/aospdtgen
 
-      - name: Download and extract dump
-        run: |
-          wget -O dump.zip "${{ github.event.inputs.DUMP }}"
-          mkdir -p dump
-          unzip -q dump.zip -d dump
-          echo "=== dump contents ==="
-          ls -la dump
-
-      - name: Unpack super.img if present
+      # ---------- 1. 从 Release 下载所有 .img ----------
+      - name: Download all .img assets from Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.inputs.RELEASE_TAG }}
+          REPO: ${{ github.event.inputs.RELEASE_REPO }}
         run: |
           set -e
-          if [ -f dump/super.img ]; then
-            echo "super.img found, unpacking..."
-            # 如果 super.img 是 sparse 格式，先转 raw
-            if file dump/super.img | grep -q "Android sparse"; then
-              echo "Converting sparse -> raw"
-              simg2img dump/super.img dump/super_raw.img
-              SUPER=dump/super_raw.img
-            else
-              SUPER=dump/super.img
-            fi
-
-            # 获取 lpunpack
-            if ! command -v lpunpack >/dev/null 2>&1; then
-              echo "Downloading lpunpack..."
-              wget -q https://github.com/Lonely-Panda/lpunpack/releases/download/v1.0/lpunpack -O /usr/local/bin/lpunpack || \
-              sudo wget -q https://github.com/Lonely-Panda/lpunpack/releases/download/v1.0/lpunpack -O /usr/local/bin/lpunpack
-              chmod +x /usr/local/bin/lpunpack 2>/dev/null || sudo chmod +x /usr/local/bin/lpunpack
-            fi
-
-            # 解包到 dump/
-            lpunpack "$SUPER" dump/
-            ls -la dump
-          else
-            echo "No super.img, assume partitions already extracted"
+          if [ -z "$REPO" ]; then
+            REPO="${{ github.repository }}"
           fi
-          echo "=== final dump ==="
+          echo "Release repo: $REPO"
+          echo "Release tag : $TAG"
+          mkdir -p dump
+
+          # --pattern "*.img" 只下载 .img 资产
+          # GitHub 自动生成的 sources.zip / zipball / tarball 不是 asset，不会被匹配
+          gh release download "$TAG" \
+            --repo "$REPO" \
+            --dir dump \
+            --pattern "*.img" \
+            --clobber
+
+          echo "=== Downloaded ==="
           ls -la dump
 
+      # ---------- 2. 如果有 super.img，解包出逻辑分区 ----------
+      - name: Unpack super.img (if present)
+        run: |
+          set -e
+          cd dump
+
+          if [ ! -f super.img ]; then
+            echo "No super.img found, skip unpacking."
+            exit 0
+          fi
+
+          echo "super.img found, unpacking..."
+
+          # 检查是否 sparse，需要先转 raw
+          SUPER=super.img
+          if file super.img | grep -qi "Android sparse"; then
+            echo "super.img is sparse, converting to raw..."
+            simg2img super.img super_raw.img
+            SUPER=super_raw.img
+          fi
+
+          # 获取 lpunpack（多源 fallback）
+          if ! command -v lpunpack >/dev/null 2>&1; then
+            echo "Downloading lpunpack..."
+            sudo bash -c '
+              set -e
+              urls=(
+                "https://github.com/Lonely-Panda/lpunpack/releases/download/v1.0/lpunpack"
+                "https://github.com/ssut/lpunpack/releases/download/v1.0/lpunpack"
+              )
+              for u in "${urls[@]}"; do
+                echo "Trying $u"
+                if wget -q "$u" -O /usr/local/bin/lpunpack; then
+                  chmod +x /usr/local/bin/lpunpack
+                  if /usr/local/bin/lpunpack --help >/dev/null 2>&1 || true; then
+                    echo "OK: $u"
+                    exit 0
+                  fi
+                fi
+              done
+              echo "All lpunpack sources failed"; exit 1
+            '
+          fi
+
+          lpunpack "$SUPER" .
+          rm -f "$SUPER"
+
+          echo "=== After unpack ==="
+          ls -la
+
+      # ---------- 3. 跑 aospdtgen ----------
       - name: Run aospdtgen
         run: |
           mkdir -p out
           python3 -m aospdtgen -o ./out/ ./dump
 
+      # ---------- 4. 打包 + 发布结果 ----------
       - name: Create ZIP archive
         run: |
           cd ./out
